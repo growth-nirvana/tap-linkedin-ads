@@ -1,6 +1,6 @@
 import singer
 from tap_linkedin_ads.streams import (STREAMS, STREAM_ERRORS, StreamSyncErrors, write_bookmark,
-                                     normalize_max_concurrency, record_stream_failure)
+                                     normalize_max_concurrency, record_stream_failure, set_lookback_days)
 from tap_linkedin_ads import leads
 
 LOGGER = singer.get_logger()
@@ -88,6 +88,10 @@ def sync(client, config, catalog, state):
     # (streams.STATISTICS_PIVOTS), so those streams take one call per campaign either way.
     member_pivots_by_account = str(config.get('member_pivots_by_account', True)).lower() not in ('false', '0', 'no', '')
     max_concurrency = normalize_max_concurrency(config.get('max_concurrency'))
+    # lookback_days_by_stream: {"<daily analytics stream>": days} over the tap's defaults
+    # (7 days; 30 for the conversion breakdown).
+    LOGGER.info('lookback days by stream (7 unless listed): %s',
+                set_lookback_days(config.get('lookback_days_by_stream')))
     LOGGER.info('member_pivots_by_account: %s, max_concurrency: %s', member_pivots_by_account, max_concurrency)
 
     # Get ALL selected streams from catalog

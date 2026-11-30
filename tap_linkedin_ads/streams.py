@@ -88,6 +88,53 @@ STATISTICS_PIVOTS = frozenset([
     'CARD_INDEX', 'PLACEMENT_NAME', 'IMPRESSION_DEVICE_TYPE', 'EVENT_STAGE',
 ])
 
+# How many days before its bookmark each analytics stream starts reading again (late data:
+# LinkedIn revises recent days; conversions keep arriving for as long as a conversion's
+# attribution window). 7 for every stream unless listed here; a run's config can change the
+# daily streams' (`lookback_days_by_stream`, set_lookback_days). The monthly streams stay at 7:
+# Aria's connector moves their bookmarks so 7 days back lands on the first of a month.
+DEFAULT_LOOKBACK_DAYS = 7
+STREAM_DEFAULT_LOOKBACK_DAYS = {
+    "ad_analytics_by_creative_with_conversion_breakdown": 30,
+}
+CONFIGURABLE_LOOKBACK_STREAMS = (
+    "ad_analytics_by_campaign",
+    "ad_analytics_by_creative",
+    "ad_analytics_by_creative_with_conversion_breakdown",
+)
+MAX_LOOKBACK_DAYS = 365
+_lookback_days_by_stream = dict(STREAM_DEFAULT_LOOKBACK_DAYS)
+
+
+def set_lookback_days(overrides):
+    """This run's lookback per stream: the defaults, then `overrides` ({stream: days}) for the
+    streams in CONFIGURABLE_LOOKBACK_STREAMS. Returns the map in use."""
+    global _lookback_days_by_stream  # pylint: disable=global-statement
+    days = dict(STREAM_DEFAULT_LOOKBACK_DAYS)
+    if isinstance(overrides, str):
+        overrides = json.loads(overrides) if overrides.strip() else {}
+    _lookback_days_by_stream = days  # defaults first, so the warning below names them
+    for stream_name, value in (overrides or {}).items():
+        if stream_name not in CONFIGURABLE_LOOKBACK_STREAMS:
+            LOGGER.warning('lookback_days_by_stream: %s keeps %s days (only %s can change)',
+                           stream_name, lookback_days(stream_name), ', '.join(CONFIGURABLE_LOOKBACK_STREAMS))
+            continue
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            raise Exception('lookback_days_by_stream.{} must be a whole number of days'.format(stream_name)) from None
+        if not 1 <= value <= MAX_LOOKBACK_DAYS:
+            raise Exception('lookback_days_by_stream.{} must be 1 to {} days'.format(stream_name, MAX_LOOKBACK_DAYS))
+        days[stream_name] = value
+    _lookback_days_by_stream = days
+    return dict(days)
+
+
+def lookback_days(stream_name):
+    """Days before its bookmark that stream_name starts reading again."""
+    return _lookback_days_by_stream.get(stream_name, DEFAULT_LOOKBACK_DAYS)
+
+
 # API errors that are about one stream's request (a bad parameter, no access to that
 # report). One of these ends that stream only; the others keep syncing and the tap exits
 # non-zero at the end (StreamSyncErrors). Sign-in, rate limit and server errors still stop
@@ -237,10 +284,11 @@ def active_campaign_ids(client, account_id, window_start, today):
 
 
 def analytics_window_start(child_bookmarks, start_date):
-    """The earliest day any analytics child will request (its bookmark minus 7 days)."""
-    bookmarks = [value for name, value in child_bookmarks.items() if name in ANALYTICS_STREAMS and value]
-    earliest = min((strptime_to_utc(value) for value in bookmarks), default=strptime_to_utc(start_date))
-    return (earliest - timedelta(days=7)).date()
+    """The earliest day any analytics child will request (its bookmark less its lookback)."""
+    starts = [strptime_to_utc(value) - timedelta(days=lookback_days(name))
+              for name, value in child_bookmarks.items() if name in ANALYTICS_STREAMS and value]
+    earliest = min(starts, default=strptime_to_utc(start_date) - timedelta(days=DEFAULT_LOOKBACK_DAYS))
+    return earliest.date()
 
 
 def get_next_url(stream_name, next_url, data):
@@ -437,13 +485,13 @@ def analytics_field_chunks(catalog, stream_name):
     return chunks
 
 
-def analytics_windows(last_datetime, date_window_size, today):
+def analytics_windows(last_datetime, date_window_size, today, lookback=DEFAULT_LOOKBACK_DAYS):
     """
-    The (start, end) date ranges `sync_ad_analytics` requests, in order: from 7 days
-    before the bookmark to today, the first window date_window_size + 1 days long and
+    The (start, end) date ranges `sync_ad_analytics` requests, in order: from `lookback`
+    days before the bookmark to today, the first window date_window_size + 1 days long and
     the rest date_window_size days (both ends are included by LinkedIn).
     """
-    window_start = (strptime_to_utc(last_datetime) - timedelta(days=7)).date()
+    window_start = (strptime_to_utc(last_datetime) - timedelta(days=lookback)).date()
     window_end = min(window_start + timedelta(days=date_window_size), today)
     window_start = min(window_start, today, window_end)
     windows = []
@@ -659,7 +707,7 @@ def sync_member_analytics_by_account(client, catalog, state, start_date, stream_
         stream_obj = STREAMS[stream_name]()
         last_datetime = stream_obj.get_bookmark(state, start_date)
         chunks = analytics_field_chunks(catalog, stream_name)
-        for window in analytics_windows(last_datetime, date_window_size, today):
+        for window in analytics_windows(last_datetime, date_window_size, today, lookback_days(stream_name)):
             plans.append((stream_obj, last_datetime, chunks, window))
 
     LOGGER.info('Account %s: %s member-pivot windows for %s campaigns, %s at a time',
@@ -679,7 +727,7 @@ def sync_member_analytics_by_account(client, catalog, state, start_date, stream_
         time_extracted = utils.now()
         transformed_data = transform_json({stream_obj.data_key: records}, stream_name)[stream_obj.data_key]
         if transformed_data:
-            last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=7)
+            last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=lookback_days(stream_name))
             window_bookmark, record_count = stream_obj.process_records(
                 catalog=catalog,
                 records=transformed_data,
@@ -1178,7 +1226,7 @@ class LinkedInAds:
         of (pivot, responses) in window order. Writes nothing, so it can run on a worker
         thread (`params` is this parent's own copy).
         """
-        last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=7)
+        last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=lookback_days(self.tap_stream_id))
 
         # Prepare date window for API call
         window_start_date = last_datetime_dt.date()
@@ -1244,7 +1292,7 @@ class LinkedInAds:
         """
         bookmark_field = next(iter(self.replication_keys))
         max_bookmark_value = last_datetime
-        last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=7)
+        last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=lookback_days(self.tap_stream_id))
 
         total_records = 0
         for pivot, responses in windows:
@@ -1856,10 +1904,12 @@ class AdAnalyticsByCreativeWithConversionBreakdown(LinkedInAds):
                       failed_streams=None, **kwargs):
         last_datetime = self.get_bookmark(state, start_date)
         today = datetime.date.today()
-        windows = analytics_windows(last_datetime, date_window_size, today)
+        lookback = lookback_days(self.tap_stream_id)
+        windows = analytics_windows(last_datetime, date_window_size, today, lookback)
+        LOGGER.info('%s: re-reading %s days before %s', self.tap_stream_id, lookback, last_datetime)
         plans = [(account_id, window) for account_id in account_list or [] for window in windows]
-        # Rows from the 7-day lookback on are written (as the other analytics streams).
-        write_from = strftime(strptime_to_utc(last_datetime) - timedelta(days=7))
+        # Rows from the lookback on are written (as the other analytics streams).
+        write_from = strftime(strptime_to_utc(last_datetime) - timedelta(days=lookback))
         max_bookmark = last_datetime
         total = 0
 
