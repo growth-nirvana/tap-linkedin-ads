@@ -13,6 +13,7 @@ from tap_linkedin_ads.urn_resolver import resolve_urns
 from tap_linkedin_ads.client import (LinkedInBadRequestError, LinkedInForbiddenError, LinkedInNotFoundError,
                                      LinkedInUnauthorizedError)
 from tap_linkedin_ads import leads
+from tap_linkedin_ads import conversions
 import json
 
 LOGGER = singer.get_logger()
@@ -1757,6 +1758,138 @@ class LeadFormResponses(LeadSyncStream):
 
 
 # Dictionary of the stream classes
+
+class Conversions(LinkedInAds):
+    """
+    The conversion rules of each ad account (Fivetran CONVERSION_HISTORY columns), from the
+    Conversions API's account finder (q=account), start/count pages.
+    https://learn.microsoft.com/en-us/linkedin/marketing/integrations/ads-reporting/conversion-tracking#find-conversions-by-ad-account
+    """
+    tap_stream_id = "conversions"
+    replication_method = "FULL_TABLE"
+    replication_keys = ["last_modified"]
+    key_properties = ["id"]
+    path = "conversions"
+    data_key = "elements"
+    account_filter = None
+    headers = {'X-Restli-Protocol-Version': "2.0.0"}
+
+    def fetch_pages(self, client, account_id, page_size):
+        """Every page of one account's conversions, as lists of raw elements."""
+        start = 0
+        while True:
+            query = 'q=account&account={}&start={}&count={}'.format(
+                conversions.account_param(account_id), start, page_size)
+            url = '{}/{}?{}'.format(BASE_URL, self.path, query)
+            LOGGER.info('URL for %s: %s', self.tap_stream_id, url)
+            data = client.get(url=url, endpoint=self.tap_stream_id, headers=dict(self.headers))
+            elements = data.get(self.data_key) or []
+            if elements:
+                yield elements
+            if leads.page_is_last(data, start, page_size):
+                return
+            start += len(elements)
+
+    # pylint: disable=too-many-arguments,unused-argument
+    def sync_endpoint(self, client, catalog, state, page_size, start_date, selected_streams,
+                      date_window_size, parent_id=None, account_list=None, failed_streams=None,
+                      **kwargs):
+        total = 0
+        for account_id in account_list or []:
+            count_for_account = 0
+            for elements in self.fetch_pages(client, account_id, page_size):
+                records = [conversions.conversion_record(element, account_id) for element in elements]
+                _, count = self.process_records(
+                    catalog=catalog,
+                    records=records,
+                    time_extracted=utils.now())
+                count_for_account += count
+            total += count_for_account
+            LOGGER.info('%s: account %s: %s conversions', self.tap_stream_id, account_id, count_for_account)
+        return total, self.get_bookmark(state, start_date)
+
+
+class AdAnalyticsByCreativeWithConversionBreakdown(LinkedInAds):
+    """
+    Conversions per day, campaign, creative and conversion (Fivetran's
+    AD_ANALYTICS_BY_CREATIVE_WITH_CONVERSION_BREAKDOWN). One adAnalytics statistics call per
+    ad account and window, pivoted by CAMPAIGN, CREATIVE and CONVERSION (conversions.py).
+
+    Windows as the other daily analytics streams: from 7 days before the bookmark to today,
+    date_window_size days each. LinkedIn sends only rows with a conversion, so the bookmark is
+    the last day read (today) once every account is done, not the last row's day: an account
+    with no conversions does not re-read from start_date each run. A window that comes back at
+    LinkedIn's row cap is asked again one day at a time.
+    """
+    tap_stream_id = "ad_analytics_by_creative_with_conversion_breakdown"
+    replication_method = "INCREMENTAL"
+    replication_keys = ["end_at"]
+    key_properties = ["creative_id", "conversion_id", "start_at"]
+    path = "adAnalytics"
+    data_key = "elements"
+    account_filter = None
+    params = {"count": ANALYTICS_ROW_LIMIT}
+
+    def fetch_window(self, client, account_id, window):
+        """Every row of one account and window (raw adAnalytics elements)."""
+        window_start, window_end = window
+        LOGGER.info('Syncing %s for account %s from %s to %s', self.tap_stream_id, account_id, window_start, window_end)
+        rows, maybe_truncated = fetch_analytics_rows(client, self.tap_stream_id, conversions.statistics_params(
+            account_id, window_start, window_end, self.params['count']))
+        if not maybe_truncated or window_start >= window_end:
+            if maybe_truncated:
+                LOGGER.warning('%s: account %s, %s: %s rows, LinkedIn may have cut some',
+                               self.tap_stream_id, account_id, window_start, len(rows))
+            return rows
+        LOGGER.info('%s: account %s, %s to %s may be cut at %s rows; asking one day at a time',
+                    self.tap_stream_id, account_id, window_start, window_end, len(rows))
+        rows = []
+        day = window_start
+        while day <= window_end:
+            rows.extend(self.fetch_window(client, account_id, (day, day)))
+            day += timedelta(days=1)
+        return rows
+
+    # pylint: disable=too-many-arguments,too-many-locals,unused-argument
+    def sync_endpoint(self, client, catalog, state, page_size, start_date, selected_streams,
+                      date_window_size, parent_id=None, account_list=None, max_concurrency=1,
+                      failed_streams=None, **kwargs):
+        last_datetime = self.get_bookmark(state, start_date)
+        today = datetime.date.today()
+        windows = analytics_windows(last_datetime, date_window_size, today)
+        plans = [(account_id, window) for account_id in account_list or [] for window in windows]
+        # Rows from the 7-day lookback on are written (as the other analytics streams).
+        write_from = strftime(strptime_to_utc(last_datetime) - timedelta(days=7))
+        max_bookmark = last_datetime
+        total = 0
+
+        def fetch(plan):
+            return self.fetch_window(client, plan[0], plan[1])
+
+        for (account_id, _window), rows in zip(plans, run_ordered(fetch, plans, max_concurrency)):
+            merged = {}
+            for element in rows:
+                row = conversions.breakdown_element(element, account_id)
+                merged[conversions.breakdown_key(row)] = row
+            if not merged:
+                continue
+            records = transform_json({self.data_key: list(merged.values())}, self.tap_stream_id)[self.data_key]
+            max_bookmark, count = self.process_records(
+                catalog=catalog,
+                records=records,
+                time_extracted=utils.now(),
+                bookmark_field='end_at',
+                max_bookmark_value=max_bookmark,
+                last_datetime=write_from)
+            total += count
+        if windows:
+            read_to = strftime(datetime.datetime.combine(windows[-1][1], datetime.time(), tzinfo=datetime.timezone.utc))
+            if strptime_to_utc(read_to) > strptime_to_utc(max_bookmark):
+                max_bookmark = read_to
+        LOGGER.info('%s: %s rows for %s accounts', self.tap_stream_id, total, len(account_list or []))
+        return total, max_bookmark
+
+
 STREAMS = {
     "accounts": Accounts,
     "video_ads": VideoAds,
@@ -1776,5 +1909,7 @@ STREAMS = {
     "ad_analytics_by_member_company": AdAnalyticsByMemberCompany,
     "ad_analytics_by_placement_name": AdAnalyticsByPlacementName,
     "lead_forms": LeadForms,
-    "lead_form_responses": LeadFormResponses
+    "lead_form_responses": LeadFormResponses,
+    "conversions": Conversions,
+    "ad_analytics_by_creative_with_conversion_breakdown": AdAnalyticsByCreativeWithConversionBreakdown,
 }
