@@ -119,6 +119,8 @@ class FakeLinkedIn:
 class ConversionsTestCase(unittest.TestCase):
 
     def setUp(self):
+        streams.set_lookback_days(None)
+        self.addCleanup(streams.set_lookback_days, None)
         self.written = []
         patcher = mock.patch.object(
             streams.LinkedInAds, 'write_record',
@@ -179,24 +181,31 @@ class TestBreakdown(ConversionsTestCase):
         self.assertEqual(total, 0)
         self.assertTrue(bookmark.startswith('2026-11-20T00:00:00'))
 
-    def test_windows_from_the_lookback_per_account(self):
+    def test_windows_from_the_30_day_lookback_per_account(self):
         client = FakeLinkedIn()
         self.sync_breakdown(client, state={'bookmarks': {BREAKDOWN: '2026-11-18T00:00:00Z'}}, accounts=('1', '2'))
         asked = [(p['accounts[0]'], day_of(p, False), day_of(p, True)) for _, p in client.calls]
-        self.assertEqual(asked, [('urn:li:sponsoredAccount:1', datetime.date(2026, 11, 11), TODAY),
-                                 ('urn:li:sponsoredAccount:2', datetime.date(2026, 11, 11), TODAY)])
+        first, second = (datetime.date(2026, 10, 19), datetime.date(2026, 11, 18)), (datetime.date(2026, 11, 19), TODAY)
+        self.assertEqual(asked, [('urn:li:sponsoredAccount:{}'.format(a),) + w for a in (1, 2) for w in (first, second)])
+
+    def test_the_lookback_is_configurable(self):
+        client = FakeLinkedIn()
+        streams.set_lookback_days({BREAKDOWN: 7})
+        self.sync_breakdown(client, state={'bookmarks': {BREAKDOWN: '2026-11-18T00:00:00Z'}})
+        self.assertEqual([day_of(p, False) for _, p in client.calls], [datetime.date(2026, 11, 11)])
 
     def test_a_full_window_is_asked_again_by_day(self):
         days = [datetime.date(2026, 11, d) for d in (12, 13, 14)]
         rows = [row(day, 11, 21, c) for day in days for c in (31, 32)]
         client = FakeLinkedIn(rows={'1': rows}, cap=4)
+        streams.set_lookback_days({BREAKDOWN: 8})
         with mock.patch.object(streams, 'ANALYTICS_ROW_LIMIT', 4):
             self.sync_breakdown(client, state={'bookmarks': {BREAKDOWN: '2026-11-19T00:00:00Z'}})
         self.assertEqual(len(self.records(BREAKDOWN)), 6)
-        self.assertEqual(len(client.calls), 1 + 9)  # the window, then each day from the 12th to today
+        self.assertEqual(len(client.calls), 1 + 10)  # the window, then each day from the 11th to today
 
     def test_rows_before_the_lookback_are_not_written(self):
-        client = FakeLinkedIn(rows={'1': [row(datetime.date(2026, 11, 2), 11, 21, 31)]})
+        client = FakeLinkedIn(rows={'1': [row(datetime.date(2026, 10, 18), 11, 21, 31)]})
         self.sync_breakdown(client, state={'bookmarks': {BREAKDOWN: '2026-11-18T00:00:00Z'}})
         self.assertEqual(self.records(BREAKDOWN), [])
 
@@ -218,6 +227,33 @@ class TestConversions(ConversionsTestCase):
         self.assertTrue(first['created'].startswith('2023-11-14T22:13:20'))
         self.assertEqual(json.loads(first['url_match_rule_expression'])[0][0]['matchValue'], '/thanks')
         self.assertEqual(sum(1 for resource, _ in client.calls if resource == 'conversions'), 3)
+
+
+class TestLookbackDays(unittest.TestCase):
+
+    def tearDown(self):
+        streams.set_lookback_days(None)
+
+    def test_defaults_30_for_the_conversion_breakdown_and_7_for_the_rest(self):
+        self.assertEqual(streams.set_lookback_days(None), {BREAKDOWN: 30})
+        self.assertEqual(streams.lookback_days(BREAKDOWN), 30)
+        for name in ('ad_analytics_by_campaign', 'ad_analytics_by_creative', 'ad_analytics_by_member_industry'):
+            self.assertEqual(streams.lookback_days(name), 7)
+
+    def test_daily_streams_take_their_own_days_and_monthly_ones_keep_7(self):
+        days = streams.set_lookback_days(json.dumps({'ad_analytics_by_creative': 14, 'ad_analytics_by_member_industry': 30}))
+        self.assertEqual(days, {BREAKDOWN: 30, 'ad_analytics_by_creative': 14})
+        self.assertEqual(streams.lookback_days('ad_analytics_by_member_industry'), 7)
+
+    def test_bad_days_are_refused(self):
+        for bad in (0, 366, 'x'):
+            with self.assertRaises(Exception):
+                streams.set_lookback_days({BREAKDOWN: bad})
+
+    def test_creative_windows_follow_their_lookback(self):
+        streams.set_lookback_days({'ad_analytics_by_creative': 14})
+        windows = streams.analytics_windows('2026-11-18T00:00:00Z', 30, TODAY, streams.lookback_days('ad_analytics_by_creative'))
+        self.assertEqual(windows[0][0], datetime.date(2026, 11, 4))
 
 
 if __name__ == '__main__':
