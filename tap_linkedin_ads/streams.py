@@ -1,5 +1,6 @@
 import urllib.parse
 import re
+import collections
 import copy
 import datetime
 import threading
@@ -544,6 +545,9 @@ def normalize_max_concurrency(value):
     return max(1, min(value, MAX_CONCURRENCY_LIMIT))
 
 
+_NOTHING = object()
+
+
 def run_ordered(func, items, max_concurrency):
     """
     Yield func(item) for each item, in the order of `items`, running up to
@@ -556,13 +560,22 @@ def run_ordered(func, items, max_concurrency):
         for item in items:
             yield func(item)
         return
+    # At most 2 x max_concurrency calls are submitted ahead of the one being handed back: the
+    # answers waiting to be written stay bounded (v1.8.3). Submitting them all at once let the
+    # calls outrun the writer: Blackbird's 11-month re-pull held 1.9 GB of answers in the tap.
+    ahead = 2 * max_concurrency
     with ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix='linkedin-analytics') as pool:
-        futures = [pool.submit(func, item) for item in items]
+        pending = collections.deque(pool.submit(func, item) for item in items[:ahead])
+        rest = iter(items[ahead:])
         try:
-            for future in futures:
-                yield future.result()
+            while pending:
+                result = pending.popleft().result()
+                following = next(rest, _NOTHING)
+                if following is not _NOTHING:
+                    pending.append(pool.submit(func, following))
+                yield result
         finally:
-            for future in futures:
+            for future in pending:
                 future.cancel()
 
 
@@ -786,7 +799,9 @@ DAILY_BY_ACCOUNT_STREAMS = ["ad_analytics_by_campaign", "ad_analytics_by_creativ
 # one campaign at a time. The reach metrics (approximateMemberReach) come back empty for a range
 # over about 92 days (checked 2026-12-01: 90 days answered, 181 empty), so windows stay at
 # ACCOUNT_WINDOW_DAYS (+1 for the first).
-ACCOUNT_WINDOW_DAYS = 60
+# Windows of 14 days: one window's answers (every field chunk) are held until merged, so a long
+# window of a large account is a lot of memory (v1.8.3; 60 before).
+ACCOUNT_WINDOW_DAYS = 14
 ANALYTICS_ROW_CAP = 5000
 
 
@@ -878,7 +893,7 @@ def sync_daily_analytics_by_account(client, catalog, state, start_date, stream_n
     and the others carry on.
     """
     today = last_day()
-    window_days = max(date_window_size, ACCOUNT_WINDOW_DAYS)
+    window_days = ACCOUNT_WINDOW_DAYS
     plans = []
     chunk_counts = {}
     for stream_name in stream_names:
