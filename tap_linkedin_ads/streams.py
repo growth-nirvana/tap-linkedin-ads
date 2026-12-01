@@ -1124,6 +1124,13 @@ class LinkedInAds:
                     # Add the last bookmark of child stream in the `child_max_bookmarks` map
                     child_max_bookmarks[child_stream_name] = child_last_datetime
 
+        # The bookmarks every account's analytics start from. child_max_bookmarks moves as each
+        # account finishes; until v1.8.1 the inactive-campaign check of the next account used it,
+        # so accounts after the first skipped campaigns active only before the first account's
+        # last day (Blackbird, Sep 2026: CrowdStrike EMEA loaded 3.42M of LinkedIn's 4.54M
+        # impressions, APJ 1.17M of 1.52M).
+        child_start_bookmarks = dict(child_max_bookmarks)
+
         # Pagination reference:
         # https://docs.microsoft.com/en-us/linkedin/shared/api-guide/concepts/pagination?context=linkedin/marketing/context
         # Each page has a "start" (offset value) and a "count" (batch size, number of records)
@@ -1182,7 +1189,7 @@ class LinkedInAds:
             account_campaign_ids = []
             active_campaigns = None
             if skip_inactive_campaigns and self.tap_stream_id == 'campaigns' and analytics_children and acct_id:
-                window_start = analytics_window_start(child_max_bookmarks, start_date)
+                window_start = analytics_window_start(child_start_bookmarks, start_date)
                 active_campaigns = active_campaign_ids(client, acct_id, window_start, last_day())
                 if not active_campaigns:
                     # Nothing listed: sync every campaign rather than trust an empty answer.

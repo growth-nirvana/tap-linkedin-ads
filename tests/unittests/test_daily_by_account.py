@@ -229,6 +229,24 @@ class DailyByAccountTestCase(unittest.TestCase):
                 for row in rows:
                     self.assertLessEqual(json.loads(row)['start_at'][:10], end.isoformat())
 
+    def test_every_account_checks_active_campaigns_from_the_same_day(self):
+        """v1.8.1: the second account's inactive-campaign check started at the day the first
+        account's analytics reached, skipping campaigns active only before it."""
+        fake = FakeLinkedIn()
+        capture = Capture()
+        with mock.patch('singer.write_record', side_effect=capture.write_record), \
+                mock.patch('singer.write_schema'), mock.patch('singer.write_state'):
+            streams.Campaigns().sync_endpoint(
+                client=fake, catalog=self.catalog, state={}, page_size=100, start_date=self.start(40),
+                selected_streams=list(DAILY), date_window_size=30, account_list=[str(a) for a in ACCOUNTS],
+                skip_inactive_campaigns=True, max_concurrency=2)
+        starts = set()
+        for url in fake.urls:
+            _, params = parse_query(url)
+            if params.get('timeGranularity') == 'ALL':
+                starts.add((params['dateRange.start.year'], params['dateRange.start.month'], params['dateRange.start.day']))
+        self.assertEqual(len(starts), 1, starts)
+
     def test_last_day(self):
         today = datetime.date.today()
         self.assertEqual(streams.set_end_date(''), None)
