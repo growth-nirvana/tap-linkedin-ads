@@ -213,6 +213,10 @@ CAMPAIGN_URN_PREFIX = 'urn:li:sponsoredCampaign:'
 
 CURSOR_BASED_PAGINATION_STREAMS = ["accounts", "campaign_groups", "campaigns", "creatives"]
 CURSOR_PAGE_SIZE = 1000
+# creatives stay at 100: pages of 1,000 got HTTP 500 after 20 s for 17 of 30 pages on aria_93's
+# daily sync (2026-12-01, each retried by the backoff); listed per account (creatives_by_account)
+# that is still a page per 100 creatives, not a call per campaign.
+CURSOR_PAGE_SIZES = {"creatives": 100}
 NEW_PATH_STREAMS = ["campaign_groups", "campaigns", "creatives"]
 BASE_URL = 'https://api.linkedin.com/rest'
 
@@ -1180,7 +1184,7 @@ class LinkedInAds:
             # LinkedIn's largest page for these finders (pageSize 1000; checked 2026-12-01 for
             # campaigns and creatives). At 100, CrowdStrike's 5,856 campaigns and 38,401 creatives
             # took 60 and 386 sequential pages.
-            page_size = CURSOR_PAGE_SIZE
+            page_size = CURSOR_PAGE_SIZES.get(self.tap_stream_id, CURSOR_PAGE_SIZE)
             endpoint_params = {
                 'pageSize': page_size,
                 **self.params
