@@ -1,6 +1,7 @@
 import singer
 from tap_linkedin_ads.streams import (STREAMS, STREAM_ERRORS, StreamSyncErrors, write_bookmark,
-                                     normalize_max_concurrency, record_stream_failure, set_lookback_days)
+                                     normalize_max_concurrency, record_stream_failure, set_lookback_days,
+                                     set_end_date)
 from tap_linkedin_ads import leads
 
 LOGGER = singer.get_logger()
@@ -88,11 +89,22 @@ def sync(client, config, catalog, state):
     # (streams.STATISTICS_PIVOTS), so those streams take one call per campaign either way.
     member_pivots_by_account = str(config.get('member_pivots_by_account', True)).lower() not in ('false', '0', 'no', '')
     max_concurrency = normalize_max_concurrency(config.get('max_concurrency'))
+    # daily_analytics_by_account (v1.8.0, default on): ad_analytics_by_campaign and
+    # ad_analytics_by_creative take one call per account, window and field chunk instead of
+    # one per campaign. creatives_by_account: creatives listed per account, not per campaign.
+    def flag(name):
+        return str(config.get(name, True)).lower() not in ('false', '0', 'no', '')
+    daily_analytics_by_account = flag('daily_analytics_by_account')
+    creatives_by_account = flag('creatives_by_account')
     # lookback_days_by_stream: {"<daily analytics stream>": days} over the tap's defaults
     # (7 days; 30 for the conversion breakdown).
     LOGGER.info('lookback days by stream (7 unless listed): %s',
                 set_lookback_days(config.get('lookback_days_by_stream')))
-    LOGGER.info('member_pivots_by_account: %s, max_concurrency: %s', member_pivots_by_account, max_concurrency)
+    LOGGER.info('member_pivots_by_account: %s, daily_analytics_by_account: %s, creatives_by_account: %s, '
+                'max_concurrency: %s', member_pivots_by_account, daily_analytics_by_account, creatives_by_account,
+                max_concurrency)
+    # end_date: the analytics windows (and the inactive-campaign check) stop there, not today.
+    LOGGER.info('analytics end_date: %s', set_end_date(config.get('end_date')) or 'today')
 
     # Get ALL selected streams from catalog
     selected_streams = []
@@ -165,6 +177,8 @@ def sync(client, config, catalog, state):
                 member_pivots_by_account=member_pivots_by_account,
                 max_concurrency=max_concurrency,
                 failed_streams=failed_streams,
+                daily_analytics_by_account=daily_analytics_by_account,
+                creatives_by_account=creatives_by_account,
                 **lead_kwargs)
         except STREAM_ERRORS as error:
             record_stream_failure(failed_streams, stream_name, error)

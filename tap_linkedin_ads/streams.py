@@ -2,6 +2,8 @@ import urllib.parse
 import re
 import copy
 import datetime
+import threading
+import time
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 import singer
@@ -135,6 +137,29 @@ def lookback_days(stream_name):
     return _lookback_days_by_stream.get(stream_name, DEFAULT_LOOKBACK_DAYS)
 
 
+# The config's end_date: the last day any analytics window reads (set_end_date). None: today.
+# Until v1.8.0 the analytics streams ignored it and read to today, so a history chunk
+# (start_date 2026-01-01, end_date 2026-02-03, run on 2026-12-01) read eleven months per campaign.
+_end_date = None
+
+
+def set_end_date(value):
+    """This run's last analytics day from the config's end_date (a date or datetime string);
+    None or '' for today. Returns the date in use, or None."""
+    global _end_date  # pylint: disable=global-statement
+    if value in (None, ''):
+        _end_date = None
+    else:
+        _end_date = strptime_to_utc(str(value)).date()
+    return _end_date
+
+
+def last_day():
+    """The last day the analytics windows read: end_date, or today when that is earlier."""
+    today = datetime.date.today()
+    return min(today, _end_date) if _end_date else today
+
+
 # API errors that are about one stream's request (a bad parameter, no access to that
 # report). One of these ends that stream only; the others keep syncing and the tap exits
 # non-zero at the end (StreamSyncErrors). Sign-in, rate limit and server errors still stop
@@ -186,6 +211,7 @@ MAX_CHUNK_LENGTH = 18
 CAMPAIGN_URN_PREFIX = 'urn:li:sponsoredCampaign:'
 
 CURSOR_BASED_PAGINATION_STREAMS = ["accounts", "campaign_groups", "campaigns", "creatives"]
+CURSOR_PAGE_SIZE = 1000
 NEW_PATH_STREAMS = ["campaign_groups", "campaigns", "creatives"]
 BASE_URL = 'https://api.linkedin.com/rest'
 
@@ -580,7 +606,7 @@ def member_pivot_params(stream_name, account_id, window, fields, campaign_id=Non
     return params
 
 
-def fetch_analytics_rows(client, stream_name, params):
+def fetch_analytics_rows(client, stream_name, params, row_limit=None):
     """
     All rows of one adAnalytics query, following `next` links if LinkedIn sends any.
     Returns (rows, maybe_truncated): a page holding ANALYTICS_ROW_LIMIT rows or more
@@ -592,7 +618,7 @@ def fetch_analytics_rows(client, stream_name, params):
     for page in sync_analytics_endpoint(client, stream_name, 'adAnalytics', query_string):
         elements = page.get('elements') or []
         rows.extend(elements)
-        if len(elements) >= ANALYTICS_ROW_LIMIT and not get_next_url(stream_name, '', page):
+        if len(elements) >= (row_limit or ANALYTICS_ROW_LIMIT) and not get_next_url(stream_name, '', page):
             maybe_truncated = True
     return rows, maybe_truncated
 
@@ -701,7 +727,7 @@ def sync_member_analytics_by_account(client, catalog, state, start_date, stream_
     first. Returns {stream_name: (records written, max bookmark)}; the caller writes
     the bookmarks once every account is done, as for the per-campaign streams.
     """
-    today = datetime.date.today()
+    today = last_day()
     plans = []
     for stream_name in stream_names:
         stream_obj = STREAMS[stream_name]()
@@ -741,6 +767,169 @@ def sync_member_analytics_by_account(client, catalog, state, start_date, stream_
             LOGGER.info('%s: account %s, %s to %s: %s records', stream_name, account_id,
                         window[0], window[1], record_count)
         results[stream_name] = (total_records, max_bookmark_value)
+    return results
+
+
+# The daily analytics streams read account-wide (analytics_by_account): one adAnalytics
+# `analytics` call per account, window and field chunk (accounts[0]=the account) instead of one
+# per campaign. The rows are the same ones the per-campaign calls return: each row is one
+# pivot value (the campaign or the creative) and day, and every campaign and creative belongs to
+# one account. 2026-12-01: a CrowdStrike US daily sync made 3,696 calls this way per account set
+# where the account-wide read makes 14 per stream and window.
+DAILY_BY_ACCOUNT_STREAMS = ["ad_analytics_by_campaign", "ad_analytics_by_creative"]
+# LinkedIn answers a DAILY query with up to 15,000 rows (ANALYTICS_ROW_CAP) and says nothing when
+# it cuts; its `count` is ignored (2026-12-01: count=10000 answered 12,250 and 15,000 rows, the
+# 12,250 complete). A window that comes back with ANALYTICS_ROW_CAP rows is split in two
+# (a DAILY row never spans days, so the halves hold the same rows) down to one day, then asked
+# one campaign at a time. The reach metrics (approximateMemberReach) come back empty for a range
+# over about 92 days (checked 2026-12-01: 90 days answered, 181 empty), so windows stay at
+# ACCOUNT_WINDOW_DAYS (+1 for the first).
+ACCOUNT_WINDOW_DAYS = 60
+ANALYTICS_ROW_CAP = 15000
+
+
+def daily_account_params(stream_name, window, fields, account_id=None, campaign_id=None):
+    """The `analytics` query of one daily stream for one window and field chunk, for an
+    account (accounts[0]) or one campaign (campaigns[0], the per-campaign fallback)."""
+    stream_params = STREAMS[stream_name].params
+    window_start, window_end = window
+    params = {'q': 'analytics', 'pivot': stream_params['pivot'], 'timeGranularity': stream_params['timeGranularity']}
+    if campaign_id is not None:
+        params['campaigns[0]'] = '{}{}'.format(CAMPAIGN_URN_PREFIX, campaign_id)
+    else:
+        params['accounts[0]'] = 'urn:li:sponsoredAccount:{}'.format(account_id)
+    params.update({
+        'dateRange.start.day': window_start.day,
+        'dateRange.start.month': window_start.month,
+        'dateRange.start.year': window_start.year,
+        'dateRange.end.day': window_end.day,
+        'dateRange.end.month': window_end.month,
+        'dateRange.end.year': window_end.year,
+        'fields': ','.join(fields),
+        'start': 0,
+        'count': stream_params.get('count', ANALYTICS_ROW_LIMIT),
+    })
+    return params
+
+
+def fetch_daily_account_rows(client, stream_name, account_id, window, fields, campaign_ids, calls):
+    """Every row of one daily stream, account, window and field chunk (fetch_analytics_rows),
+    the window split in halves while LinkedIn may have cut it, then per campaign for a single
+    day. `calls` counts the requests ({'calls': n, 'splits': n})."""
+    calls['calls'] += 1
+    rows, maybe_truncated = fetch_analytics_rows(
+        client, stream_name, daily_account_params(stream_name, window, fields, account_id=account_id),
+        row_limit=ANALYTICS_ROW_CAP)
+    if not maybe_truncated:
+        return rows
+    window_start, window_end = window
+    calls['splits'] += 1
+    if window_start < window_end:
+        middle = window_start + timedelta(days=(window_end - window_start).days // 2)
+        LOGGER.info('%s: account %s, %s to %s may be cut at %s rows; asking %s to %s and %s to %s',
+                    stream_name, account_id, window_start, window_end, len(rows),
+                    window_start, middle, middle + timedelta(days=1), window_end)
+        return (fetch_daily_account_rows(client, stream_name, account_id, (window_start, middle), fields, campaign_ids, calls)
+                + fetch_daily_account_rows(client, stream_name, account_id, (middle + timedelta(days=1), window_end),
+                                           fields, campaign_ids, calls))
+    LOGGER.info('%s: account %s, %s may be cut at %s rows; asking each of %s campaigns',
+                stream_name, account_id, window_start, len(rows), len(campaign_ids))
+    rows = []
+    for campaign_id in campaign_ids:
+        calls['calls'] += 1
+        campaign_rows, cut = fetch_analytics_rows(
+            client, stream_name, daily_account_params(stream_name, window, fields, campaign_id=campaign_id),
+            row_limit=ANALYTICS_ROW_CAP)
+        if cut:
+            LOGGER.warning('%s: campaign %s, %s: %s rows, LinkedIn may have dropped some',
+                           stream_name, campaign_id, window_start, len(campaign_rows))
+        rows.extend(campaign_rows)
+    return rows
+
+
+def sync_daily_analytics_by_account(client, catalog, state, start_date, stream_names, account_id,
+                                    campaign_ids, date_window_size, failed_streams,
+                                    max_concurrency=DEFAULT_MAX_CONCURRENCY):
+    """
+    The daily analytics streams of one account, account-wide (DAILY_BY_ACCOUNT_STREAMS).
+
+    Every (stream, window, field chunk) call runs on a pool of up to max_concurrency threads;
+    the answers are merged and written from this thread in stream then window order, as the
+    per-campaign path writes them (merge_responses, write: process_records from bookmark less
+    lookback). Returns {stream_name: (records written, max bookmark)}; the caller writes the
+    bookmarks once every account is done. A stream LinkedIn rejects is noted in failed_streams
+    and the others carry on.
+    """
+    today = last_day()
+    window_days = max(date_window_size, ACCOUNT_WINDOW_DAYS)
+    plans = []
+    chunk_counts = {}
+    for stream_name in stream_names:
+        stream_obj = STREAMS[stream_name]()
+        last_datetime = stream_obj.get_bookmark(state, start_date)
+        chunks = analytics_field_chunks(catalog, stream_name)
+        chunk_counts[stream_name] = len(chunks)
+        for window in analytics_windows(last_datetime, window_days, today, lookback_days(stream_name)):
+            for index, chunk in enumerate(chunks):
+                plans.append((stream_obj, last_datetime, window, index, chunk))
+
+    counts = {'calls': 0, 'splits': 0}
+    lock = threading.Lock()
+
+    def fetch(plan):
+        stream_obj, _, window, _, chunk = plan
+        mine = {'calls': 0, 'splits': 0}
+        try:
+            return fetch_daily_account_rows(client, stream_obj.tap_stream_id, account_id, window, chunk,
+                                            campaign_ids, mine), None
+        except STREAM_ERRORS as error:
+            return None, error
+        finally:
+            with lock:
+                counts['calls'] += mine['calls']
+                counts['splits'] += mine['splits']
+
+    started = time.monotonic()
+    results = {}
+    pending = {}
+    for plan, (rows, error) in zip(plans, run_ordered(fetch, plans, max_concurrency)):
+        stream_obj, last_datetime, window, index, chunk = plan
+        stream_name = stream_obj.tap_stream_id
+        if stream_name in failed_streams:
+            continue
+        if error is not None:
+            record_stream_failure(failed_streams, stream_name, error)
+            continue
+        pending.setdefault((stream_name, window), []).append(rows)
+        if index < chunk_counts[stream_name] - 1:
+            continue
+        responses = pending.pop((stream_name, window))
+        total_records, max_bookmark_value = results.get(stream_name, (0, last_datetime))
+        pivot = stream_obj.params['pivot']
+        raw_records = merge_responses(pivot, responses, client, stream_name)
+        if pivot == 'CAMPAIGN':
+            # The per-campaign call stamped its campaign; here the row's pivot value is it.
+            for element in raw_records.values():
+                element.setdefault('campaign', element['pivot_value'])
+        transformed_data = transform_json({stream_obj.data_key: list(raw_records.values())}, stream_name)[stream_obj.data_key]
+        if transformed_data:
+            last_datetime_dt = strptime_to_utc(last_datetime) - timedelta(days=lookback_days(stream_name))
+            window_bookmark, record_count = stream_obj.process_records(
+                catalog=catalog,
+                records=transformed_data,
+                time_extracted=utils.now(),
+                bookmark_field=next(iter(stream_obj.replication_keys)),
+                max_bookmark_value=last_datetime,
+                last_datetime=strftime(last_datetime_dt))
+            if strptime_to_utc(window_bookmark) > strptime_to_utc(max_bookmark_value):
+                max_bookmark_value = window_bookmark
+            total_records += record_count
+            LOGGER.info('%s: account %s, %s to %s: %s records', stream_name, account_id, window[0], window[1], record_count)
+        results[stream_name] = (total_records, max_bookmark_value)
+    LOGGER.info('ANALYTICS ACCOUNT account=%s streams=%s windows=%s calls=%s splits=%s concurrency=%s '
+                'last_day=%s seconds=%.1f', account_id, ','.join(stream_names),
+                len({(p[0].tap_stream_id, p[2]) for p in plans}), counts['calls'], counts['splits'],
+                max_concurrency, today, time.monotonic() - started)
     return results
 
 
@@ -886,7 +1075,9 @@ class LinkedInAds:
                       skip_inactive_campaigns=False,
                       member_pivots_by_account=False,
                       max_concurrency=1,
-                      failed_streams=None):
+                      failed_streams=None,
+                      daily_analytics_by_account=False,
+                      creatives_by_account=False):
         """
         Sync a specific parent or child endpoint.
 
@@ -902,6 +1093,12 @@ class LinkedInAds:
         (see sync_member_analytics_by_account), up to max_concurrency calls at once. Only
         streams whose pivot the statistics finder accepts go that way (pivots_by_account):
         none of the MEMBER_* ones do, so they take the per-campaign calls.
+
+        With daily_analytics_by_account (v1.8.0), ad_analytics_by_campaign and
+        ad_analytics_by_creative are read account-wide once the account's campaigns are
+        listed (sync_daily_analytics_by_account). With creatives_by_account, creatives are
+        listed once per account (every campaign's creatives, in pages) instead of one call per
+        campaign.
         """
         if failed_streams is None:
             failed_streams = {}
@@ -938,8 +1135,10 @@ class LinkedInAds:
 
         if self.tap_stream_id in CURSOR_BASED_PAGINATION_STREAMS:
             # hardcoding the pagesize to 1000 for stream - accounts, as search and pageToken param can't be present at the same time.
-            if self.tap_stream_id == "accounts":
-                page_size = 1000
+            # LinkedIn's largest page for these finders (pageSize 1000; checked 2026-12-01 for
+            # campaigns and creatives). At 100, CrowdStrike's 5,856 campaigns and 38,401 creatives
+            # took 60 and 386 sequential pages.
+            page_size = CURSOR_PAGE_SIZE
             endpoint_params = {
                 'pageSize': page_size,
                 **self.params
@@ -970,6 +1169,13 @@ class LinkedInAds:
         account_level_children = []
         if member_pivots_by_account and self.tap_stream_id == 'campaigns':
             account_level_children = [c for c in children if c in selected_streams and pivots_by_account(c)]
+        daily_account_children = []
+        if daily_analytics_by_account and self.tap_stream_id == 'campaigns':
+            daily_account_children = [c for c in children if c in selected_streams and c in DAILY_BY_ACCOUNT_STREAMS]
+        account_level_children = account_level_children + [c for c in daily_account_children
+                                                           if c not in account_level_children]
+        account_creatives = (creatives_by_account and self.tap_stream_id == 'campaigns'
+                             and 'creatives' in children and 'creatives' in selected_streams)
         analytics_children = [c for c in children if c in selected_streams and c in ANALYTICS_STREAMS
                               and c not in account_level_children]
         for acct_id, next_url in urllist:
@@ -977,13 +1183,13 @@ class LinkedInAds:
             active_campaigns = None
             if skip_inactive_campaigns and self.tap_stream_id == 'campaigns' and analytics_children and acct_id:
                 window_start = analytics_window_start(child_max_bookmarks, start_date)
-                active_campaigns = active_campaign_ids(client, acct_id, window_start, datetime.date.today())
+                active_campaigns = active_campaign_ids(client, acct_id, window_start, last_day())
                 if not active_campaigns:
                     # Nothing listed: sync every campaign rather than trust an empty answer.
                     active_campaigns = None
                 if active_campaigns is not None:
-                    LOGGER.info('Account %s: %s campaigns active since %s; analytics only for those',
-                                acct_id, len(active_campaigns), window_start)
+                    LOGGER.info('Account %s: %s campaigns active from %s to %s; analytics only for those',
+                                acct_id, len(active_campaigns), window_start, last_day())
             skipped = 0
             while next_url: #pylint: disable=too-many-nested-blocks
                 LOGGER.info('URL for %s: %s', self.tap_stream_id, next_url)
@@ -1030,12 +1236,13 @@ class LinkedInAds:
                 # Loop thru parent batch records for each children objects
                 for child_stream_name in children:
                     if (child_stream_name in selected_streams and child_stream_name not in account_level_children
-                            and child_stream_name not in failed_streams):
+                            and child_stream_name not in failed_streams
+                            and not (account_creatives and child_stream_name == 'creatives')):
                         # For each parent record
                         child_obj = STREAMS[child_stream_name]()
 
-                        if self.tap_stream_id == 'campaigns' and child_stream_name in MEMBER_PIVOT_STREAMS:
-                            skipped += self.sync_member_analytics_per_campaign(
+                        if self.tap_stream_id == 'campaigns' and child_stream_name in ANALYTICS_STREAMS:
+                            skipped += self.sync_analytics_per_campaign(
                                 client, catalog, state, start_date, date_window_size, child_obj,
                                 pre_singer_transformed_data, active_campaigns, child_max_bookmarks,
                                 failed_streams, max_concurrency)
@@ -1121,7 +1328,39 @@ class LinkedInAds:
             if active_campaigns is not None:
                 LOGGER.info('Account %s: skipped %s analytics requests for inactive campaigns', acct_id, skipped)
 
-            pending_account_children = [c for c in account_level_children if c not in failed_streams]
+            if account_creatives and 'creatives' not in failed_streams and acct_id:
+                creatives_obj = STREAMS['creatives']()
+                # No campaigns criteria: every creative of the account, in cursor pages.
+                creatives_obj.params = {k: v for k, v in STREAMS['creatives'].params.items() if k != 'campaigns'}
+                creatives_started = time.monotonic()
+                try:
+                    child_total_records, child_batch_bookmark_value = creatives_obj.sync_endpoint(
+                        client=client, catalog=catalog, state=state, page_size=page_size,
+                        start_date=start_date, selected_streams=selected_streams,
+                        date_window_size=date_window_size, account_list=[acct_id],
+                        failed_streams=failed_streams)
+                    if strptime_to_utc(child_batch_bookmark_value) > strptime_to_utc(child_max_bookmarks.get('creatives')):
+                        child_max_bookmarks['creatives'] = strftime(strptime_to_utc(child_batch_bookmark_value))
+                    LOGGER.info('CREATIVES ACCOUNT account=%s records=%s seconds=%.1f',
+                                acct_id, child_total_records, time.monotonic() - creatives_started)
+                except STREAM_ERRORS as error:
+                    record_stream_failure(failed_streams, 'creatives', error)
+
+            pending_daily = [c for c in daily_account_children if c not in failed_streams]
+            if pending_daily and account_campaign_ids:
+                account_results = sync_daily_analytics_by_account(
+                    client=client, catalog=catalog, state=state, start_date=start_date,
+                    stream_names=pending_daily, account_id=acct_id, campaign_ids=account_campaign_ids,
+                    date_window_size=date_window_size, failed_streams=failed_streams,
+                    max_concurrency=max_concurrency)
+                for child_stream_name, (child_total_records, child_batch_bookmark_value) in account_results.items():
+                    if strptime_to_utc(child_batch_bookmark_value) > strptime_to_utc(child_max_bookmarks.get(child_stream_name)):
+                        child_max_bookmarks[child_stream_name] = strftime(strptime_to_utc(child_batch_bookmark_value))
+                    LOGGER.info('Synced: %s, account: %s, total_records: %s',
+                                child_stream_name, acct_id, child_total_records)
+
+            pending_account_children = [c for c in account_level_children
+                                        if c not in failed_streams and c not in daily_account_children]
             if pending_account_children and account_campaign_ids:
                 try:
                     account_results = sync_member_analytics_by_account(
@@ -1156,12 +1395,15 @@ class LinkedInAds:
         return total_records, max_bookmark_value
 
     # pylint: disable=too-many-arguments,too-many-locals
-    def sync_member_analytics_per_campaign(self, client, catalog, state, start_date, date_window_size,
-                                           child_obj, campaign_records, active_campaigns,
-                                           child_max_bookmarks, failed_streams, max_concurrency):
+    def sync_analytics_per_campaign(self, client, catalog, state, start_date, date_window_size,
+                                    child_obj, campaign_records, active_campaigns,
+                                    child_max_bookmarks, failed_streams, max_concurrency):
         """
-        One MEMBER_* child of `campaigns` for one page of campaigns: one adAnalytics
-        `analytics` call per campaign, window and field chunk, as sync_ad_analytics makes.
+        One analytics child of `campaigns` (the daily ad_analytics_by_campaign and
+        ad_analytics_by_creative, the monthly MEMBER_* and placement reports) for one page of
+        campaigns: one adAnalytics `analytics` call per campaign, window and field chunk, as
+        sync_ad_analytics makes. Until v1.8.0 only the MEMBER_* streams ran here; the daily
+        ones went one campaign at a time (a 515-campaign account: one call every 0.12 s).
 
         The calls of up to max_concurrency campaigns run at once on worker threads
         (fetch_ad_analytics, which writes nothing); the records are written from this
@@ -1193,10 +1435,17 @@ class LinkedInAds:
             return child_obj.fetch_ad_analytics(client, catalog, child_last_datetime, date_window_size,
                                                 parent_id=parent_id, params=params)
 
+        # Where the time goes: per page of campaigns, the calls made, how many at once, how long.
+        calls_per_window = len(analytics_field_chunks(catalog, child_stream_name))
+        started = time.monotonic()
+        windows_read = 0
+        done = 0
         try:
             for parent_id, windows in zip(campaign_ids, run_ordered(fetch, campaign_ids, max_concurrency)):
                 LOGGER.info('Syncing: %s, parent_stream: %s, parent_id: %s',
                             child_stream_name, self.tap_stream_id, parent_id)
+                windows_read += len(windows)
+                done += 1
                 child_total_records, child_batch_bookmark_value = child_obj.write_ad_analytics(
                     client, catalog, child_last_datetime, windows, parent_id=parent_id)
 
@@ -1209,6 +1458,10 @@ class LinkedInAds:
                 LOGGER.info('FINISHED Syncing: %s', child_stream_name)
         except STREAM_ERRORS as error:
             record_stream_failure(failed_streams, child_stream_name, error)
+        LOGGER.info('ANALYTICS PAGE stream=%s campaigns=%s skipped_inactive=%s windows=%s calls=%s '
+                    'concurrency=%s last_day=%s seconds=%.1f',
+                    child_stream_name, done, skipped, windows_read, windows_read * calls_per_window,
+                    max_concurrency, last_day(), time.monotonic() - started)
         return skipped
 
     # pylint: disable=too-many-branches,too-many-statements,unused-argument
@@ -1231,7 +1484,8 @@ class LinkedInAds:
         # Prepare date window for API call
         window_start_date = last_datetime_dt.date()
         window_end_date = window_start_date + timedelta(days=date_window_size)
-        today = datetime.date.today()
+        # The last day read: the config's end_date, else today (named `today` below).
+        today = last_day()
 
         # Ensure end_date is not in the future
         if window_end_date > today:
@@ -1903,7 +2157,7 @@ class AdAnalyticsByCreativeWithConversionBreakdown(LinkedInAds):
                       date_window_size, parent_id=None, account_list=None, max_concurrency=1,
                       failed_streams=None, **kwargs):
         last_datetime = self.get_bookmark(state, start_date)
-        today = datetime.date.today()
+        today = last_day()
         lookback = lookback_days(self.tap_stream_id)
         windows = analytics_windows(last_datetime, date_window_size, today, lookback)
         LOGGER.info('%s: re-reading %s days before %s', self.tap_stream_id, lookback, last_datetime)
