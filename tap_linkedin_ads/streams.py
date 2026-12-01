@@ -777,15 +777,17 @@ def sync_member_analytics_by_account(client, catalog, state, start_date, stream_
 # one account. 2026-12-01: a CrowdStrike US daily sync made 3,696 calls this way per account set
 # where the account-wide read makes 14 per stream and window.
 DAILY_BY_ACCOUNT_STREAMS = ["ad_analytics_by_campaign", "ad_analytics_by_creative"]
-# LinkedIn answers a DAILY query with up to 15,000 rows (ANALYTICS_ROW_CAP) and says nothing when
-# it cuts; its `count` is ignored (2026-12-01: count=10000 answered 12,250 and 15,000 rows, the
-# 12,250 complete). A window that comes back with ANALYTICS_ROW_CAP rows is split in two
+# LinkedIn cuts a DAILY answer without saying so, and not at one row count: impressions-type
+# field chunks stop at 15,000 rows, but the chunk holding approximateMemberReach came back with
+# 12,574 rows for 19 days of CrowdStrike US creatives where its days hold ~21,000 (1-, 5- and
+# 10-day answers, up to 11,275 rows, were whole and equal to the per-campaign ones). So an
+# answer of ANALYTICS_ROW_CAP rows or more is never trusted: its window is split in two
 # (a DAILY row never spans days, so the halves hold the same rows) down to one day, then asked
 # one campaign at a time. The reach metrics (approximateMemberReach) come back empty for a range
 # over about 92 days (checked 2026-12-01: 90 days answered, 181 empty), so windows stay at
 # ACCOUNT_WINDOW_DAYS (+1 for the first).
 ACCOUNT_WINDOW_DAYS = 60
-ANALYTICS_ROW_CAP = 15000
+ANALYTICS_ROW_CAP = 5000
 
 
 def daily_account_params(stream_name, window, fields, account_id=None, campaign_id=None):
@@ -812,26 +814,41 @@ def daily_account_params(stream_name, window, fields, account_id=None, campaign_
     return params
 
 
-def fetch_daily_account_rows(client, stream_name, account_id, window, fields, campaign_ids, calls):
+def fetch_daily_account_rows(client, stream_name, account_id, window, fields, campaign_ids, calls, hint=None):
     """Every row of one daily stream, account, window and field chunk (fetch_analytics_rows),
     the window split in halves while LinkedIn may have cut it, then per campaign for a single
-    day. `calls` counts the requests ({'calls': n, 'splits': n})."""
+    day. `calls` counts the requests ({'calls': n, 'splits': n}). `hint` ({'days': n}, shared by
+    the calls of one account and stream) is the longest window not cut so far: a longer one is
+    asked in pieces of that length straight away instead of being cut again."""
+    window_start, window_end = window
+    if hint is not None and hint.get('days') and (window_end - window_start).days + 1 > hint['days']:
+        rows = []
+        piece_start = window_start
+        while piece_start <= window_end:
+            piece_end = min(window_end, piece_start + timedelta(days=hint['days'] - 1))
+            rows.extend(fetch_daily_account_rows(client, stream_name, account_id, (piece_start, piece_end), fields,
+                                                 campaign_ids, calls, hint))
+            piece_start = piece_end + timedelta(days=1)
+        return rows
     calls['calls'] += 1
     rows, maybe_truncated = fetch_analytics_rows(
         client, stream_name, daily_account_params(stream_name, window, fields, account_id=account_id),
         row_limit=ANALYTICS_ROW_CAP)
     if not maybe_truncated:
         return rows
-    window_start, window_end = window
     calls['splits'] += 1
     if window_start < window_end:
         middle = window_start + timedelta(days=(window_end - window_start).days // 2)
+        if hint is not None:
+            half = (middle - window_start).days + 1
+            hint['days'] = min(hint.get('days') or half, half)
         LOGGER.info('%s: account %s, %s to %s may be cut at %s rows; asking %s to %s and %s to %s',
                     stream_name, account_id, window_start, window_end, len(rows),
                     window_start, middle, middle + timedelta(days=1), window_end)
-        return (fetch_daily_account_rows(client, stream_name, account_id, (window_start, middle), fields, campaign_ids, calls)
+        return (fetch_daily_account_rows(client, stream_name, account_id, (window_start, middle), fields, campaign_ids,
+                                         calls, hint)
                 + fetch_daily_account_rows(client, stream_name, account_id, (middle + timedelta(days=1), window_end),
-                                           fields, campaign_ids, calls))
+                                           fields, campaign_ids, calls, hint))
     LOGGER.info('%s: account %s, %s may be cut at %s rows; asking each of %s campaigns',
                 stream_name, account_id, window_start, len(rows), len(campaign_ids))
     rows = []
@@ -875,13 +892,16 @@ def sync_daily_analytics_by_account(client, catalog, state, start_date, stream_n
 
     counts = {'calls': 0, 'splits': 0}
     lock = threading.Lock()
+    # The longest window not cut so far, per stream (a plain dict read and set by the workers:
+    # a stale read only costs one more split).
+    hints = {name: {} for name in stream_names}
 
     def fetch(plan):
         stream_obj, _, window, _, chunk = plan
         mine = {'calls': 0, 'splits': 0}
         try:
             return fetch_daily_account_rows(client, stream_obj.tap_stream_id, account_id, window, chunk,
-                                            campaign_ids, mine), None
+                                            campaign_ids, mine, hints[stream_obj.tap_stream_id]), None
         except STREAM_ERRORS as error:
             return None, error
         finally:
