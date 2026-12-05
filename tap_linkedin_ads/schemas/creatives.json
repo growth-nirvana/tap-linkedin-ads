@@ -103,6 +103,12 @@
         "string"
       ]
     },
+    "name": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
     "intended_status": {
       "type": [
         "null",
