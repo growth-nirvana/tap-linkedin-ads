@@ -2,7 +2,8 @@ import singer
 from tap_linkedin_ads.streams import (STREAMS, STREAM_ERRORS, StreamSyncErrors, write_bookmark,
                                      normalize_max_concurrency, record_stream_failure, set_lookback_days,
                                      set_end_date)
-from tap_linkedin_ads import leads
+from tap_linkedin_ads import leads, posts
+from tap_linkedin_ads import streams as streams_module
 
 LOGGER = singer.get_logger()
 
@@ -115,6 +116,18 @@ def sync(client, config, catalog, state):
     if not selected_streams:
         return
 
+    # posts reads the posts the creatives point at: the creatives are listed (and, when not
+    # selected themselves, not written), and posts runs once every account's creatives are in.
+    streams_module.POST_REFERENCES = None
+    streams_module.LIST_ONLY_STREAMS.clear()
+    if 'posts' in selected_streams:
+        since = (config.get('stream_since') or {}).get('posts')
+        streams_module.POST_REFERENCES = posts.References(since=since)
+        if 'creatives' not in selected_streams:
+            streams_module.LIST_ONLY_STREAMS.add('creatives')
+            selected_streams.append('creatives')
+        LOGGER.info('posts: the posts of creatives %s', 'changed since {}'.format(since) if since else '(all)')
+
     # last_stream = Previous currently synced stream, if the load was interrupted
     last_stream = singer.get_currently_syncing(state)
     LOGGER.info('last/currently syncing stream: %s', last_stream)
@@ -122,6 +135,8 @@ def sync(client, config, catalog, state):
     # Get the list of streams(to sync stream itself or its child stream) for which
     # sync method needs to be called
     stream_to_sync = get_streams_to_sync(selected_streams)
+    if 'posts' in stream_to_sync:
+        stream_to_sync = [name for name in stream_to_sync if name != 'posts'] + ['posts']
 
     # A stream whose request LinkedIn rejects is skipped and the others carry on; the tap
     # exits non-zero once they are done (StreamSyncErrors).

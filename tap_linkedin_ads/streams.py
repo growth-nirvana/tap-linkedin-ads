@@ -17,6 +17,7 @@ from tap_linkedin_ads.client import (LinkedInBadRequestError, LinkedInForbiddenE
                                      LinkedInUnauthorizedError)
 from tap_linkedin_ads import leads
 from tap_linkedin_ads import conversions
+from tap_linkedin_ads import posts
 import json
 
 LOGGER = singer.get_logger()
@@ -219,6 +220,13 @@ CURSOR_PAGE_SIZE = 1000
 CURSOR_PAGE_SIZES = {"creatives": 100}
 NEW_PATH_STREAMS = ["campaign_groups", "campaigns", "creatives"]
 BASE_URL = 'https://api.linkedin.com/rest'
+
+# The posts stream reads the posts the run's creatives point at (posts.References): while it is
+# selected, the creatives stream notes them here as it lists them. Set by sync.sync.
+POST_REFERENCES = None
+# Streams listed only for another stream (creatives for posts, when creatives isn't selected):
+# read but not written.
+LIST_ONLY_STREAMS = set()
 
 def write_bookmark(state, value, stream_name):
     """
@@ -1751,6 +1759,24 @@ class Creatives(LinkedInAds):
     headers = {'X-Restli-Protocol-Version': "2.0.0",
                "X-RestLi-Method": "FINDER"}
 
+    def write_schema(self, catalog):
+        if self.tap_stream_id in LIST_ONLY_STREAMS:
+            return
+        super().write_schema(catalog)
+
+    def process_records(self, catalog, records, time_extracted, bookmark_field=None,
+                        max_bookmark_value=None, last_datetime=None, parent_id=None):
+        """Notes each creative's post for the posts stream (when it runs), then writes the
+        creatives, unless they are only listed for the posts (LIST_ONLY_STREAMS)."""
+        if POST_REFERENCES is not None:
+            for record in records:
+                POST_REFERENCES.add(record)
+        if self.tap_stream_id in LIST_ONLY_STREAMS:
+            return max_bookmark_value, 0
+        return super().process_records(catalog, records, time_extracted, bookmark_field=bookmark_field,
+                                       max_bookmark_value=max_bookmark_value, last_datetime=last_datetime,
+                                       parent_id=parent_id)
+
 class AdAnalyticsByCampaign(LinkedInAds):
     """
     https://docs.microsoft.com/en-us/linkedin/marketing/integrations/ads-reporting/ads-reporting#analytics-finder
@@ -2240,6 +2266,60 @@ class AdAnalyticsByCreativeWithConversionBreakdown(LinkedInAds):
         return total, max_bookmark
 
 
+class Posts(LinkedInAds):
+    """
+    The posts behind the creatives (Fivetran's POST_HISTORY and CONTENT): every
+    urn:li:share / urn:li:ugcPost the creatives listed this run point at, BATCH_SIZE per batch
+    get, up to max_concurrency calls at once. Runs after campaigns (whose creatives it needs).
+
+    A post LinkedIn won't return (404 deleted, 403 another organization's) is left out and counted;
+    a refused call (400/403/404 for the whole batch) fails the stream as any other.
+    https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api#batch-get-posts
+    """
+    tap_stream_id = "posts"
+    replication_method = "FULL_TABLE"
+    replication_keys = ["last_modified_time"]
+    key_properties = ["id"]
+    path = "posts"
+    data_key = "results"
+    account_filter = None
+
+    # pylint: disable=too-many-arguments,too-many-locals,unused-argument
+    def sync_endpoint(self, client, catalog, state, page_size, start_date, selected_streams,
+                      date_window_size, parent_id=None, account_list=None, max_concurrency=1,
+                      failed_streams=None, **kwargs):
+        references = POST_REFERENCES or posts.References()
+        batches = references.batches()
+        LOGGER.info('POSTS creatives_with_posts=%s posts=%s batches=%s since=%s unchanged_skipped=%s',
+                    references.creatives, len(references.accounts), len(batches),
+                    references.since.date().isoformat() if references.since else 'everything',
+                    references.skipped_unchanged)
+
+        def fetch(urns):
+            return client.get(url=posts.batch_url(BASE_URL, urns), endpoint=self.tap_stream_id,
+                              headers=dict(posts.HEADERS))
+
+        total = 0
+        missing = {}
+        max_bookmark = self.get_bookmark(state, start_date)
+        for urns, data in zip(batches, run_ordered(fetch, batches, max_concurrency)):
+            results = data.get('results') or {}
+            for urn, error in (data.get('errors') or {}).items():
+                status = str((error or {}).get('status'))
+                missing[status] = missing.get(status, 0) + 1
+            records = [posts.post_record(results[urn], references.accounts.get(urn))
+                       for urn in urns if urn in results]
+            if not records:
+                continue
+            max_bookmark, count = self.process_records(
+                catalog=catalog, records=records, time_extracted=utils.now(),
+                bookmark_field='last_modified_time', max_bookmark_value=max_bookmark)
+            total += count
+        LOGGER.info('POSTS records=%s not_returned=%s', total,
+                    ', '.join('{} HTTP {}'.format(n, s) for s, n in sorted(missing.items())) or 0)
+        return total, max_bookmark
+
+
 STREAMS = {
     "accounts": Accounts,
     "video_ads": VideoAds,
@@ -2262,4 +2342,5 @@ STREAMS = {
     "lead_form_responses": LeadFormResponses,
     "conversions": Conversions,
     "ad_analytics_by_creative_with_conversion_breakdown": AdAnalyticsByCreativeWithConversionBreakdown,
+    "posts": Posts,
 }

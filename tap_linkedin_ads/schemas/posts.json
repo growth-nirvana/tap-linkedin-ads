@@ -1,0 +1,288 @@
+{
+  "type": [
+    "null",
+    "object"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "type": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "account_id": {
+      "type": [
+        "null",
+        "integer"
+      ]
+    },
+    "author": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "commentary": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "container_entity": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "visibility": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "lifecycle_state": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "lifecycle_state_info_content_status": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "lifecycle_state_info_is_edited_by_author": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "lifecycle_state_info_review_status": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "is_reshare_disabled_by_author": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "content_call_to_action_label": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_landing_page": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "distribution_feed_distribution": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "distribution_external_distribution_channels": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": [
+          "null",
+          "string"
+        ]
+      }
+    },
+    "ad_context_is_dsc": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "ad_context_dsc_name": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "ad_context_dsc_ad_type": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "ad_context_dsc_status": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "ad_context_dsc_ad_account": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "response_context_parent": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "response_context_root": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "created_time": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "last_modified_time": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "first_published_at": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "content_type_of_content": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_media_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_media_title": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_media_alt_text": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_article_title": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_article_description": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_article_source": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_article_thumbnail": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_article_thumbnail_alt_text": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_multi_image_alt_text": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_multi_image_ids": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": [
+          "null",
+          "string"
+        ]
+      }
+    },
+    "content_carousel_card_count": {
+      "type": [
+        "null",
+        "integer"
+      ]
+    },
+    "content_poll_question": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_poll_settings_duration": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_poll_settings_vote_selection_type": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "content_poll_settings_is_voter_visible_to_author": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "content_poll_unique_voters_count": {
+      "type": [
+        "null",
+        "integer"
+      ]
+    },
+    "content_reference_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    }
+  }
+}
