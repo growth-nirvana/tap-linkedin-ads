@@ -594,6 +594,63 @@
         "null",
         "string"
       ]
+    },
+    "connected_television_only": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "optimization_preference": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "frequency_optimization_preference": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "frequency": {
+              "type": [
+                "null",
+                "integer"
+              ]
+            },
+            "optimization_type": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "time_span": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "duration": {
+                  "type": [
+                    "null",
+                    "integer"
+                  ]
+                },
+                "unit": {
+                  "type": [
+                    "null",
+                    "string"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

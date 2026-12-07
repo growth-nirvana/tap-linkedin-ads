@@ -66,6 +66,189 @@
                 "null",
                 "string"
               ]
+            },
+            "image": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          }
+        },
+        "spotlight": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "call_to_action": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "description": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "headline": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "landing_page": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "logo": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "organization_name": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "show_member_profile_photo": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            }
+          }
+        },
+        "follow": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "call_to_action": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "description": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "headline": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "logo": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "organization_name": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "show_member_profile_photo": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            }
+          }
+        },
+        "jobs": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "logo": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "organization_name": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "show_member_profile_photo": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            }
+          }
+        },
+        "event_ad": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "direct_sponsored_content": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "event": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "hide_preview_video": {
+              "type": [
+                "null",
+                "boolean"
+              ]
+            },
+            "post": {
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          }
+        },
+        "document_ad": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "gated_leadgen_preview_page_count": {
+              "type": [
+                "null",
+                "integer"
+              ]
             }
           }
         }
@@ -137,6 +320,60 @@
           "null",
           "string"
         ]
+      }
+    },
+    "inline_content": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "leadgen_call_to_action": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "destination": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "label": {
+          "type": [
+            "null",
+            "string"
+          ]
+        }
+      }
+    },
+    "review": {
+      "type": [
+        "null",
+        "object"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "rejection_reasons": {
+          "type": [
+            "null",
+            "array"
+          ],
+          "items": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
       }
     }
   }

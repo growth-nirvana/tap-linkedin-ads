@@ -1,3 +1,4 @@
+import json
 import re
 from re import sub
 from decimal import Decimal
@@ -226,8 +227,24 @@ def transform_campaigns(data_dict): #pylint: disable=too-many-branches,too-many-
 
     return new_dict
 
+def flatten_creative_texts(data_dict):
+    """Follower ads' headline and description are {preApproved: <LinkedIn text key>} or
+    {custom: <text>}; both come out as the text (Fivetran's follower_headline, follower_description).
+    inlineContent (a whole post) comes out as JSON text (Fivetran's inline_content)."""
+    follow = (data_dict.get('content') or {}).get('follow')
+    if isinstance(follow, dict):
+        for key in ('headline', 'description'):
+            value = follow.get(key)
+            if isinstance(value, dict):
+                follow[key] = value.get('custom') or value.get('pre_approved')
+    if isinstance(data_dict.get('inline_content'), (dict, list)):
+        data_dict['inline_content'] = json.dumps(data_dict['inline_content'], sort_keys=True)
+    return data_dict
+
+
 # Abstract variables to type with key/value pairs
 def transform_creatives(data_dict):
+    data_dict = flatten_creative_texts(data_dict)
     if 'variables' not in data_dict:
         return data_dict
 
