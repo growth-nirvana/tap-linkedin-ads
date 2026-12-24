@@ -543,6 +543,47 @@ def analytics_windows(last_datetime, date_window_size, today, lookback=DEFAULT_L
     return windows
 
 
+def month_windows(last_datetime, today, lookback=DEFAULT_LOOKBACK_DAYS):
+    """
+    The (start, end) date ranges of a MONTHLY stream: whole calendar months, from the month
+    holding `lookback` days before the bookmark through today (the last one ends today).
+
+    LinkedIn labels a MONTHLY row with its whole month whatever window asked for it, so a
+    window ending mid-month gave two rows for that month, each covering part of it, and the
+    parts' approximate metrics do not add up to the month's (costInUsd came back missing or
+    different). One window per month gives the one row LinkedIn, and Fivetran, has for it.
+    """
+    start = (strptime_to_utc(last_datetime) - timedelta(days=lookback)).date().replace(day=1)
+    start = min(start, today.replace(day=1))
+    windows = []
+    while start <= today:
+        next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        windows.append((start, min(next_month - timedelta(days=1), today)))
+        start = next_month
+    return windows
+
+
+def is_monthly(stream_name):
+    return STREAMS[stream_name].params.get('timeGranularity') == 'MONTHLY'
+
+
+def month_params(window_start, window_end):
+    """The adAnalytics dateRange params of one window."""
+    return {'dateRange.start.day': window_start.day,
+            'dateRange.start.month': window_start.month,
+            'dateRange.start.year': window_start.year,
+            'dateRange.end.day': window_end.day,
+            'dateRange.end.month': window_end.month,
+            'dateRange.end.year': window_end.year}
+
+
+def stream_windows(stream_name, last_datetime, date_window_size, today, lookback):
+    """The windows one analytics stream reads: calendar months for MONTHLY, else analytics_windows."""
+    if is_monthly(stream_name):
+        return month_windows(last_datetime, today, lookback)
+    return analytics_windows(last_datetime, date_window_size, today, lookback)
+
+
 def normalize_max_concurrency(value):
     """`max_concurrency` from the config as an int from 1 to MAX_CONCURRENCY_LIMIT."""
     if value in (None, ''):
@@ -758,7 +799,7 @@ def sync_member_analytics_by_account(client, catalog, state, start_date, stream_
         stream_obj = STREAMS[stream_name]()
         last_datetime = stream_obj.get_bookmark(state, start_date)
         chunks = analytics_field_chunks(catalog, stream_name)
-        for window in analytics_windows(last_datetime, date_window_size, today, lookback_days(stream_name)):
+        for window in stream_windows(stream_name, last_datetime, date_window_size, today, lookback_days(stream_name)):
             plans.append((stream_obj, last_datetime, chunks, window))
 
     LOGGER.info('Account %s: %s member-pivot windows for %s campaigns, %s at a time',
@@ -1571,6 +1612,13 @@ class LinkedInAds:
         # If "count=100" and records=100 in the API are the same then the next URL will be returned and if we hit that URL, 400 error code will be returned.
         # This case is unreachable because here "count" is 10000 and at maximum, only 3000 records will be returned in an API response.
 
+        # MONTHLY streams read whole calendar months (month_windows), one window each.
+        months = month_windows(last_datetime, today, lookback_days(self.tap_stream_id)) \
+            if is_monthly(self.tap_stream_id) else []
+        if months:
+            window_start_date, window_end_date = months.pop(0)
+            static_params.update(month_params(window_start_date, window_end_date))
+
         windows = []
         while window_end_date <= today:
             responses = []
@@ -1586,6 +1634,12 @@ class LinkedInAds:
             pivot = query_params["pivot"] if "pivot" in query_params.keys() else None
             windows.append((pivot, responses))
 
+            if is_monthly(self.tap_stream_id):
+                if not months:
+                    break
+                window_start_date, window_end_date = months.pop(0)
+                static_params = {**static_params, **month_params(window_start_date, window_end_date)}
+                continue
             window_start_date, window_end_date, static_params = shift_sync_window(static_params, today, date_window_size)
 
             # The window just synced ended on today: nothing is left to request.

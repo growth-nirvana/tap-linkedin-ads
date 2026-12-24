@@ -320,7 +320,7 @@ class TestPivotToCampaignMapping(MemberPivotTestCase):
                                         int(p['dateRange.end.day'])))
                 if window not in requested:
                     requested.append(window)
-            self.assertEqual(streams.analytics_windows(last, size, today), requested, (days_back, size))
+            self.assertEqual(streams.month_windows(last, today), requested, (days_back, size))
 
 
 class TestParityWithPerCampaignPath(AccountPathTestCase):
@@ -771,3 +771,46 @@ class TestPerCampaignConcurrency(MemberPivotTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestMonthWindows(unittest.TestCase):
+    """MONTHLY rows are labeled with their whole month: each window must be one calendar month."""
+
+    def test_calendar_months_through_today(self):
+        today = datetime.date(2026, 12, 24)
+        self.assertEqual(streams.month_windows('2026-10-08T00:00:00Z', today), [
+            (datetime.date(2026, 10, 1), datetime.date(2026, 10, 31)),
+            (datetime.date(2026, 11, 1), datetime.date(2026, 11, 30)),
+            (datetime.date(2026, 12, 1), datetime.date(2026, 12, 24)),
+        ])
+
+    def test_lookback_reaches_the_previous_month_and_year(self):
+        today = datetime.date(2027, 3, 2)
+        self.assertEqual(streams.month_windows('2027-01-05T00:00:00Z', today), [
+            (datetime.date(2026, 12, 1), datetime.date(2026, 12, 31)),
+            (datetime.date(2027, 1, 1), datetime.date(2027, 1, 31)),
+            (datetime.date(2027, 2, 1), datetime.date(2027, 2, 28)),
+            (datetime.date(2027, 3, 1), datetime.date(2027, 3, 2)),
+        ])
+
+    def test_bookmark_after_today_reads_this_month(self):
+        today = datetime.date(2026, 12, 24)
+        self.assertEqual(streams.month_windows('2027-02-01T00:00:00Z', today),
+                         [(datetime.date(2026, 12, 1), datetime.date(2026, 12, 24))])
+
+    def test_no_window_ends_mid_month_except_today(self):
+        today = datetime.date(2026, 12, 24)
+        windows = streams.month_windows('2026-01-01T00:00:00Z', today)
+        self.assertEqual(windows[0][0], datetime.date(2025, 12, 1))
+        for start, end in windows[:-1]:
+            self.assertEqual(start.day, 1)
+            self.assertEqual(end.month, start.month)
+            self.assertEqual((end + datetime.timedelta(days=1)).day, 1)
+
+    def test_only_monthly_streams_use_calendar_months(self):
+        today = datetime.date(2026, 12, 24)
+        last = '2026-10-08T00:00:00Z'
+        self.assertEqual(streams.stream_windows('ad_analytics_by_member_company_size', last, 30, today, 7),
+                         streams.month_windows(last, today, 7))
+        self.assertEqual(streams.stream_windows('ad_analytics_by_campaign', last, 30, today, 7),
+                         streams.analytics_windows(last, 30, today, 7))
