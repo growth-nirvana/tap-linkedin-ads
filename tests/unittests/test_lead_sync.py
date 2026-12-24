@@ -108,11 +108,14 @@ class FakeLinkedIn:
     """leadForms / leadFormResponses by owner, with start/count pages and
     submittedAtTimeRange, as LinkedIn answers them. `refuse` maps account id -> error."""
 
-    def __init__(self, forms=None, responses=None, refuse=None, total_in_paging=True):
+    def __init__(self, forms=None, responses=None, refuse=None, total_in_paging=True, total_is_page=False,
+                 ignore_start=False):
         self.forms = forms or {}
         self.responses = responses or {}
         self.refuse = refuse or {}
         self.total_in_paging = total_in_paging
+        self.total_is_page = total_is_page
+        self.ignore_start = ignore_start
         self.calls = []
 
     def get(self, url=None, path=None, endpoint=None, headers=None, **kwargs):
@@ -133,10 +136,10 @@ class FakeLinkedIn:
                 start, end = [int(part.split(':')[1]) for part in window.strip('()').split(',')]
                 rows = [r for r in rows if start <= r['submittedAt'] <= end]
         start, count = int(params['start']), int(params['count'])
-        page = rows[start:start + count]
+        page = rows[0:count] if self.ignore_start else rows[start:start + count]
         paging = {'start': start, 'count': count, 'links': []}
         if self.total_in_paging:
-            paging['total'] = len(rows)
+            paging['total'] = len(page) if self.total_is_page else len(rows)
         return {'elements': page, 'paging': paging}
 
 
@@ -208,6 +211,26 @@ class TestPagination(LeadSyncTestCase):
         self.assertEqual([int(p['start']) for _, p, _ in client.calls], [0, 100, 200])
         self.assertEqual(sorted(r['id'] for r in self.records('lead_forms')), list(range(250)))
         self.assertTrue(bookmark.startswith('2026-11-20T12:00:00'))
+
+    def test_forms_page_past_a_total_that_counts_only_the_page(self):
+        # leadForms answers paging.total = the page's row count (Blackbird aria_93 stopped at
+        # 100 forms per account): a full page still asks for the next one.
+        client = FakeLinkedIn(forms={'1': [form(n, 1, NOW_MS - n) for n in range(250)]}, total_is_page=True)
+        total, _ = streams.LeadForms().sync_endpoint(
+            client=client, catalog=selected_catalog(['lead_forms']), state={}, page_size=100,
+            start_date='2026-11-01T00:00:00Z', selected_streams=['lead_forms'], date_window_size=30,
+            account_list=['1'])
+        self.assertEqual(total, 250)
+        self.assertEqual([int(p['start']) for _, p, _ in client.calls], [0, 100, 200])
+
+    def test_a_repeated_page_stops_the_account(self):
+        client = FakeLinkedIn(forms={'1': [form(n, 1, NOW_MS - n) for n in range(250)]}, ignore_start=True)
+        total, _ = streams.LeadForms().sync_endpoint(
+            client=client, catalog=selected_catalog(['lead_forms']), state={}, page_size=100,
+            start_date='2026-11-01T00:00:00Z', selected_streams=['lead_forms'], date_window_size=30,
+            account_list=['1'])
+        self.assertEqual(total, 100)
+        self.assertEqual([int(p['start']) for _, p, _ in client.calls], [0, 100])
 
     def test_responses_page_without_a_total(self):
         rows = [response('r{}'.format(n), 1, NOW_MS - n * 1000) for n in range(200)]

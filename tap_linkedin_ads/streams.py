@@ -1993,7 +1993,7 @@ class LeadSyncStream(LinkedInAds):
 
     def fetch_pages(self, client, account_id, page_size, window=None):
         """Every page of the finder for one account, as lists of raw elements."""
-        start = 0
+        start, previous = 0, None
         while True:
             params = {**self.owner_params(account_id, window), 'start': start, 'count': page_size}
             query = '&'.join('{}={}'.format(key, value) for key, value in params.items())
@@ -2001,6 +2001,11 @@ class LeadSyncStream(LinkedInAds):
             LOGGER.info('URL for %s: %s', self.tap_stream_id, url)
             data = client.get(url=url, endpoint=self.tap_stream_id, headers=dict(self.headers))
             elements = data.get(self.data_key) or []
+            ids = leads.page_ids(elements)
+            if elements and ids == previous:
+                LOGGER.warning('%s: start=%s returned the previous page again; stopping', self.tap_stream_id, start)
+                return
+            previous = ids
             if elements:
                 yield elements
             if leads.page_is_last(data, start, page_size):
@@ -2150,7 +2155,7 @@ class Conversions(LinkedInAds):
 
     def fetch_pages(self, client, account_id, page_size):
         """Every page of one account's conversions, as lists of raw elements."""
-        start = 0
+        start, previous = 0, None
         while True:
             query = 'q=account&account={}&start={}&count={}'.format(
                 conversions.account_param(account_id), start, page_size)
@@ -2158,6 +2163,11 @@ class Conversions(LinkedInAds):
             LOGGER.info('URL for %s: %s', self.tap_stream_id, url)
             data = client.get(url=url, endpoint=self.tap_stream_id, headers=dict(self.headers))
             elements = data.get(self.data_key) or []
+            ids = leads.page_ids(elements)
+            if elements and ids == previous:
+                LOGGER.warning('%s: start=%s returned the previous page again; stopping', self.tap_stream_id, start)
+                return
+            previous = ids
             if elements:
                 yield elements
             if leads.page_is_last(data, start, page_size):

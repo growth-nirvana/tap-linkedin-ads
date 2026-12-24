@@ -275,10 +275,17 @@ def lead_form_response_record(response):
 
 
 def page_is_last(data, start, count):
-    """True when a start/count page is the last: fewer rows than asked for, or LinkedIn's
-    total says nothing is left."""
+    """True when a start/count page is the last: fewer rows than asked for.
+
+    LinkedIn's paging.total is not trusted on a full page: the leadForms finder answers
+    total = the page's own row count, so believing it stopped every ad account at its first
+    100 forms (Blackbird aria_93: 100 of CrowdStrike US's 1,507). A full page asks for the
+    next one, and an empty or short page ends the account.
+    """
     elements = data.get('elements') or []
-    total = (data.get('paging') or {}).get('total')
-    if len(elements) < count:
-        return True
-    return isinstance(total, int) and start + len(elements) >= total
+    return len(elements) < count
+
+
+def page_ids(elements):
+    """A page's identity, to stop if LinkedIn ignores `start` and answers the same page again."""
+    return tuple(str(element.get('id') or element.get('leadFormResponse') or element) for element in elements)
